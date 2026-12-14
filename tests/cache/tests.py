@@ -13,6 +13,7 @@ import unittest
 from functools import wraps
 from pathlib import Path
 from unittest import mock, skipIf
+from urllib.parse import urljoin
 
 import django
 from django.conf import settings
@@ -53,6 +54,7 @@ from django.test import (
     override_settings,
 )
 from django.test.signals import setting_changed
+from django.test.testcases import SerializeMixin
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone, translation
 from django.utils.cache import (
@@ -671,12 +673,19 @@ class BaseCacheTests:
         """
         Passing in zero into timeout results in a value that is not cached
         """
+        cache.set("key1", "eggs", 5)
         cache.set("key1", "eggs", 0)
         self.assertIsNone(cache.get("key1"))
 
         self.assertIs(cache.add("key2", "ham", 0), True)
         self.assertIsNone(cache.get("key2"))
 
+        # add() with a 0 timeout doesn't delete an existing key.
+        cache.set("key2", "salad", 5)
+        self.assertIs(cache.add("key2", "biscuits", 0), False)
+        self.assertEqual(cache.get("key2"), "salad")
+
+        cache.set_many({"key3": "sausage", "key4": "lobster bisque"}, 5)
         cache.set_many({"key3": "sausage", "key4": "lobster bisque"}, 0)
         self.assertIsNone(cache.get("key3"))
         self.assertIsNone(cache.get("key4"))
@@ -1653,7 +1662,9 @@ RedisCache_params = configured_caches.get("django.core.cache.backends.redis.Redi
 redis_excluded_caches = {"cull", "zero_cull"}
 
 
-class BaseMemcachedTests(BaseCacheTests):
+class BaseMemcachedTests(SerializeMixin, BaseCacheTests):
+    lockfile = __file__
+
     # By default it's assumed that the client doesn't clean up connections
     # properly, in which case the backend must do so after each request.
     should_disconnect_on_close = True
@@ -2380,6 +2391,52 @@ class CacheUtils(SimpleTestCase):
             "views.decorators.cache.cache_page.settingsprefix.GET."
             "beaf87a9a99ee81c673ea2d67ccbec2a.d41d8cd98f00b204e9800998ecf8427e",
         )
+
+    def test_get_cache_key_dot_segments(self):
+        tests = [
+            ("/a/../b/", "/b/"),
+            ("/a/./b/", "/a/b/"),
+            ("/a/../b/../c/", "/c/"),
+            ("/a/.", "/a/"),
+            ("/a/..", "/"),
+            (
+                "/a/../b/?a=1&a=2",
+                "/b/?a=1&a=2",
+            ),
+        ]
+        for index, (path, different_path_normalized) in enumerate(tests):
+            with self.subTest(path=path):
+                # URL resolution normalizes these paths, but cache keys must
+                # preserve the original request path.
+                self.assertEqual(
+                    urljoin("https://example.com/", path),
+                    f"https://example.com{different_path_normalized}",
+                )
+                key_prefix = f"dot-segments-{index}"
+                original_request = self.factory.get(path)
+                different_request = self.factory.get(different_path_normalized)
+                original_request_path_key = learn_cache_key(
+                    original_request, HttpResponse(), key_prefix=key_prefix
+                )
+                self.assertEqual(
+                    get_cache_key(original_request, key_prefix=key_prefix),
+                    original_request_path_key,
+                )
+                # Learning one path must not populate the other path's
+                # Vary-header registry.
+                self.assertIsNone(
+                    get_cache_key(different_request, key_prefix=key_prefix)
+                )
+                different_request_path_key = learn_cache_key(
+                    different_request, HttpResponse(), key_prefix=key_prefix
+                )
+                self.assertNotEqual(
+                    original_request_path_key, different_request_path_key
+                )
+                self.assertEqual(
+                    get_cache_key(different_request, key_prefix=key_prefix),
+                    different_request_path_key,
+                )
 
     def test_cache_key_varies_by_url(self):
         """

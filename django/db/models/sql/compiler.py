@@ -269,20 +269,22 @@ class SQLCompiler:
         selected = []
         select_fields = None
         if self.query.selected is None:
-            selected = [
-                *(
-                    (alias, RawSQL(*args))
-                    for alias, args in self.query.extra_select.items()
-                ),
-                *((None, col) for col in cols),
-                *self.query.annotation_select.items(),
-            ]
-            select_fields = list(
-                range(
-                    len(self.query.extra_select),
-                    len(self.query.extra_select) + len(cols),
+            # RemovedInDjango2029Warning: remove the `extra` partitioning and
+            # expand *query.annotation_select.items() when deprecation period
+            # ends.
+            if self.query.values_select_all:
+                extra, annotation_select = (
+                    self.query._partition_extra_annotation_select()
                 )
-            )
+            else:
+                extra = {}
+                annotation_select = self.query.annotation_select
+            selected = [
+                *extra.items(),
+                *((None, col) for col in cols),
+                *annotation_select.items(),
+            ]
+            select_fields = list(range(len(cols)))
         else:
             select_fields = []
             for index, (alias, expression) in enumerate(self.query.selected.items()):
@@ -336,9 +338,7 @@ class SQLCompiler:
         return ret, klass_info, annotations
 
     def _order_by_pairs(self):
-        if self.query.extra_order_by:
-            ordering = self.query.extra_order_by
-        elif not self.query.default_ordering:
+        if not self.query.default_ordering:
             ordering = self.query.order_by
         elif self.query.order_by:
             ordering = self.query.order_by
@@ -454,46 +454,18 @@ class SQLCompiler:
                 yield OrderBy(expr, descending=descending), False
                 continue
 
-            if "." in field and field in self.query.extra_order_by:
-                # This came in through an extra(order_by=...) addition. Pass it
-                # on verbatim.
-                table, col = col.split(".", 1)
-                yield (
-                    OrderBy(
-                        RawSQL("%s.%s" % (self.quote_name(table), col), []),
-                        descending=descending,
-                    ),
-                    False,
-                )
-                continue
-
-            if self.query.extra and col in self.query.extra:
-                if col in self.query.extra_select:
-                    yield (
-                        OrderBy(
-                            Ref(col, RawSQL(*self.query.extra[col])),
-                            descending=descending,
-                        ),
-                        True,
-                    )
-                else:
-                    yield (
-                        OrderBy(RawSQL(*self.query.extra[col]), descending=descending),
-                        False,
-                    )
+            if self.query.combinator and self.select:
+                # Don't use the first model's field because other
+                # combined queries might define it differently.
+                yield OrderBy(F(col), descending=descending), False
             else:
-                if self.query.combinator and self.select:
-                    # Don't use the first model's field because other
-                    # combined queries might define it differently.
-                    yield OrderBy(F(col), descending=descending), False
-                else:
-                    # 'col' is of the form 'field' or 'field1__field2' or
-                    # '-field1__field2__field', etc.
-                    yield from self.find_ordering_name(
-                        field,
-                        self.query.get_meta(),
-                        default_order=default_order,
-                    )
+                # 'col' is of the form 'field' or 'field1__field2' or
+                # '-field1__field2__field', etc.
+                yield from self.find_ordering_name(
+                    field,
+                    self.query.get_meta(),
+                    default_order=default_order,
+                )
 
     def get_order_by(self):
         """
@@ -506,6 +478,7 @@ class SQLCompiler:
         """
         result = []
         seen = set()
+        order_by_idx = len(self.query.select)
         for expr, is_ref in self._order_by_pairs():
             resolved = expr.resolve_expression(self.query, allow_joins=True, reuse=None)
             if not is_ref and self.query.combinator and self.select:
@@ -528,9 +501,9 @@ class SQLCompiler:
                         )
                         break
                 else:
-                    # Add column used in ORDER BY clause to the selected
-                    # columns and to each combined query.
-                    order_by_idx = len(self.query.select) + 1
+                    # Ensure the ORDER BY column is selected by each combined
+                    # query.
+                    order_by_idx += 1
                     col_alias = f"__orderbycol{order_by_idx}"
                     for q in self.query.combined_queries:
                         # If fields were explicitly selected through values()
@@ -541,7 +514,11 @@ class SQLCompiler:
                                 "the result set."
                             )
                         q.add_annotation(expr_src, col_alias)
-                    self.query.add_select_col(resolved, col_alias)
+                    # Without an explicit selection, the ordering column is
+                    # supplied by the annotations added to the combined
+                    # queries.
+                    if self.query.selected is not None:
+                        self.query.add_select_col(resolved, col_alias)
                     resolved.set_source_expressions([Ref(col_alias, src)])
             sql, params = self.compile(resolved)
             # Don't add the same column twice, but the order direction is
@@ -2205,7 +2182,6 @@ class SQLUpdateCompiler(SQLCompiler):
         query = self.query.chain(klass=Query)
         query.select_related = False
         query.clear_ordering(force=True)
-        query.extra = {}
         query.select = []
         meta = query.get_meta()
         fields = [meta.pk.name]
